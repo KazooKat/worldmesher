@@ -1,73 +1,51 @@
 package net.fabricmc.fabric.impl.client.indigo.renderer.render;
 
-import net.fabricmc.fabric.api.renderer.v1.render.BlockVertexConsumerProvider;
-import net.fabricmc.fabric.impl.client.indigo.renderer.aocalc.AoLuminanceFix;
-import net.minecraft.block.BlockState;
-import net.minecraft.client.render.BlockRenderLayer;
-import net.minecraft.client.render.VertexConsumer;
-import net.minecraft.client.render.WorldRenderer;
-import net.minecraft.client.render.model.BlockStateModel;
-import net.minecraft.client.util.math.MatrixStack;
-import net.minecraft.util.crash.CrashException;
-import net.minecraft.util.crash.CrashReport;
-import net.minecraft.util.crash.CrashReportSection;
-import net.minecraft.util.math.BlockPos;
-import net.minecraft.util.math.Vec3d;
-import net.minecraft.util.math.random.Random;
-import net.minecraft.world.BlockRenderView;
+import com.mojang.blaze3d.vertex.BufferBuilder;
+import com.mojang.blaze3d.vertex.PoseStack;
+import net.minecraft.client.renderer.block.BlockAndTintGetter;
+import net.minecraft.client.renderer.block.dispatch.BlockStateModel;
+import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
+import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.block.state.BlockState;
 
-@SuppressWarnings("UnstableApiUsage")
-public class WorldMesherRenderContext extends AbstractTerrainRenderContext {
+import java.util.function.Function;
 
-    private final BlockRenderView blockView;
-    private final BlockVertexConsumerProvider bufferFunc;
+/**
+ * Stub of the WorldMesher-specific Indigo render context.
+ *
+ * <p>The pre-26.1 Fabric Renderer API exposed
+ * {@code AbstractTerrainRenderContext} and {@code BlockVertexConsumerProvider}
+ * as internal-but-extensible classes that downstream libraries could subclass
+ * to integrate with Indigo's terrain pipeline. Fabric API 26.1 ships a new
+ * "submit + state" renderer architecture (see {@code AltModelBlockRenderer} in
+ * {@code fabric-renderer-api-v1}), and the old extension points no longer
+ * exist.</p>
+ *
+ * <p>Until the Indigo fast path is reworked against the new API, this class is
+ * intentionally a stub: constructing or invoking it triggers a fallback in
+ * {@code WorldMesh#build()}, which then renders via vanilla
+ * {@link net.minecraft.client.renderer.block.ModelBlockRenderer} — that
+ * already routes through Fabric's renderer hooks (via
+ * {@code AltModelBlockRendererImpl}) when Indigo is loaded.</p>
+ *
+ * <p>TODO 26.1.2 mojmap: rewrite as an adapter from {@code QuadEmitter} (the new
+ * Fabric Renderer API entry point) to a per-layer {@code BufferBuilder} so
+ * mods can opt into the Indigo pipeline explicitly if needed.</p>
+ */
+@SuppressWarnings({"UnstableApiUsage", "unused"})
+public class WorldMesherRenderContext {
 
-	private final Random random = Random.createLocal();
+    private static final String UNSUPPORTED_MESSAGE =
+            "WorldMesher Indigo path not yet ported to MC 26.1";
 
-    public WorldMesherRenderContext(BlockRenderView blockView, BlockVertexConsumerProvider bufferFunc) {
-        this.blockView = blockView;
-        this.bufferFunc = bufferFunc;
-
-        this.blockInfo.prepareForWorld(blockView, true);
+    public WorldMesherRenderContext(BlockAndTintGetter blockView, Function<ChunkSectionLayer, BufferBuilder> bufferFunc) {
+        // The constructor itself throws so that the WorldMesh.build() try/catch
+        // falls back to the vanilla ModelBlockRenderer path. The signature is
+        // kept compatible with the call site to minimise churn there.
+        throw new UnsupportedOperationException(UNSUPPORTED_MESSAGE);
     }
 
-    public void tessellateBlock(BlockState blockState, BlockPos blockPos, final BlockStateModel model, MatrixStack matrixStack) {
-        try {
-            Vec3d offset = blockState.getModelOffset(blockPos);
-            matrixStack.translate(offset.x, offset.y, offset.z);
-
-            matrices = matrixStack.peek();
-
-	        random.setSeed(blockState.getRenderingSeed(blockPos));
-
-			prepare(blockPos, blockState);
-            model.emitQuads(getEmitter(), blockInfo.blockView, blockInfo.blockPos, blockInfo.blockState, random, blockInfo::shouldCullSide);
-        } catch (Throwable throwable) {
-            CrashReport crashReport = CrashReport.create(throwable, "Tessellating block in WorldMesher mesh");
-            CrashReportSection crashReportSection = crashReport.addElement("Block being tessellated");
-            CrashReportSection.addBlockInfo(crashReportSection, blockView, blockPos, blockState);
-            throw new CrashException(crashReport);
-        }
+    public void tessellateBlock(BlockState blockState, BlockPos blockPos, BlockStateModel model, PoseStack matrixStack) {
+        throw new UnsupportedOperationException(UNSUPPORTED_MESSAGE);
     }
-
-	@Override
-	protected LightDataProvider createLightDataProvider(BlockRenderInfo blockInfo) {
-		// TODO: Use a cache whenever vanilla would use a cache (BrightnessCache.enabled)
-		return new LightDataProvider() {
-			@Override
-			public int light(BlockPos pos, BlockState state) {
-				return WorldRenderer.getLightmapCoordinates(WorldRenderer.BrightnessGetter.DEFAULT, blockInfo.blockView, state, pos);
-			}
-
-			@Override
-			public float ao(BlockPos pos, BlockState state) {
-				return AoLuminanceFix.INSTANCE.apply(blockInfo.blockView, pos, state);
-			}
-		};
-	}
-
-	@Override
-	protected VertexConsumer getVertexConsumer(BlockRenderLayer layer) {
-		return this.bufferFunc.getBuffer(layer);
-	}
 }

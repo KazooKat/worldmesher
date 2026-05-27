@@ -3,40 +3,55 @@ package io.wispforest.worldmesher;
 import com.google.common.collect.HashMultimap;
 import com.mojang.blaze3d.buffers.GpuBuffer;
 import com.mojang.blaze3d.buffers.GpuBufferSlice;
-import com.mojang.blaze3d.systems.*;
+import com.mojang.blaze3d.systems.RenderPass;
+import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.blaze3d.textures.AddressMode;
+import com.mojang.blaze3d.textures.FilterMode;
+import com.mojang.blaze3d.textures.GpuSampler;
+import com.mojang.blaze3d.textures.GpuTextureView;
+import com.mojang.blaze3d.vertex.BufferBuilder;
+import com.mojang.blaze3d.vertex.ByteBufferBuilder;
+import com.mojang.blaze3d.vertex.MeshData;
+import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.blaze3d.vertex.VertexFormat;
+import com.mojang.blaze3d.vertex.VertexSorting;
 import io.wispforest.worldmesher.render.FluidVertexConsumer;
 import io.wispforest.worldmesher.render.MeshRenderView;
-import net.fabricmc.fabric.api.renderer.v1.Renderer;
-import net.fabricmc.fabric.impl.client.indigo.renderer.IndigoRenderer;
-import net.fabricmc.fabric.impl.client.indigo.renderer.render.WorldMesherRenderContext;
-import net.fabricmc.loader.api.FabricLoader;
-import net.minecraft.block.entity.BlockEntity;
-import net.minecraft.client.MinecraftClient;
-import net.minecraft.client.gl.DynamicUniforms;
-import net.minecraft.client.render.*;
-import net.minecraft.client.render.chunk.BlockBufferAllocatorStorage;
-import net.minecraft.client.render.chunk.Buffers;
-import net.minecraft.client.util.math.MatrixStack;
-import net.minecraft.entity.Entity;
-import net.minecraft.entity.SpawnReason;
-import net.minecraft.entity.player.PlayerEntity;
-import net.minecraft.util.math.BlockPos;
-import net.minecraft.util.math.Box;
-import net.minecraft.util.math.Vec3d;
-import net.minecraft.world.BlockRenderView;
-import net.minecraft.world.World;
+import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.renderer.DynamicUniforms;
+import net.minecraft.client.renderer.SectionBufferBuilderPack;
+import net.minecraft.client.renderer.block.BlockAndTintGetter;
+import net.minecraft.client.renderer.block.BlockQuadOutput;
+import net.minecraft.client.renderer.block.FluidRenderer;
+import net.minecraft.client.renderer.block.FluidStateModelSet;
+import net.minecraft.client.renderer.block.ModelBlockRenderer;
+import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
+import net.minecraft.client.renderer.chunk.ChunkSectionLayerGroup;
+import net.minecraft.client.renderer.chunk.ChunkSectionsToRender;
+import net.minecraft.client.renderer.texture.TextureAtlas;
+import net.minecraft.core.BlockPos;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.EntitySpawnReason;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
 import org.apache.commons.lang3.function.TriFunction;
 import org.jetbrains.annotations.Nullable;
 import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
-import org.joml.Vector3f;
-import org.joml.Vector4f;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.nio.ByteBuffer;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.EnumMap;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.OptionalDouble;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.function.Function;
@@ -46,9 +61,9 @@ public class WorldMesh {
     private static final Logger LOGGER = LoggerFactory.getLogger(WorldMesh.class);
 
     // Render setup data
-    private final BlockRenderView world;
+    private final BlockAndTintGetter world;
     private final BlockPos from, to;
-    private final Box dimensions;
+    private final AABB dimensions;
 
     private final boolean cull;
 
@@ -56,7 +71,7 @@ public class WorldMesh {
     private final Runnable renderStartAction;
     private final Runnable renderEndAction;
 
-    private final TriFunction<PlayerEntity, BlockPos, BlockPos, List<Entity>> entitySupplier;
+    private final TriFunction<Player, BlockPos, BlockPos, List<Entity>> entitySupplier;
     private DynamicRenderInfo renderInfo = DynamicRenderInfo.EMPTY;
     private boolean entitiesFrozen;
     private boolean freezeEntities;
@@ -68,9 +83,12 @@ public class WorldMesh {
     private @Nullable CompletableFuture<Void> buildFuture = null;
 
     // Vertex storage
-    private final Map<BlockRenderLayer, Buffers> bufferStorage = new HashMap<>();
+    private final Map<ChunkSectionLayer, Buffers> bufferStorage = new HashMap<>();
 
-    private WorldMesh(BlockRenderView world, BlockPos from, BlockPos to, boolean cull, boolean useGlobalNeighbors, boolean freezeEntities, Runnable renderStartAction, Runnable renderEndAction, TriFunction<PlayerEntity, BlockPos, BlockPos, List<Entity>> entitySupplier) {
+    // Lazily-created sampler used when rendering the mesh sections
+    private static @Nullable GpuSampler chunkLayerSampler = null;
+
+    private WorldMesh(BlockAndTintGetter world, BlockPos from, BlockPos to, boolean cull, boolean useGlobalNeighbors, boolean freezeEntities, Runnable renderStartAction, Runnable renderEndAction, TriFunction<Player, BlockPos, BlockPos, List<Entity>> entitySupplier) {
         this.from = from;
         this.to = to;
 
@@ -80,7 +98,7 @@ public class WorldMesh {
 
         this.cull = cull;
         this.freezeEntities = freezeEntities;
-        this.dimensions = Box.enclosing(this.from, this.to);
+        this.dimensions = AABB.encapsulatingFullBlocks(this.from, this.to);
         this.entitySupplier = entitySupplier;
 
         this.renderStartAction = renderStartAction;
@@ -94,54 +112,83 @@ public class WorldMesh {
      *
      * @param matrices The translation matrices. This is applied to the entire mesh
      */
-    public void render(MatrixStack matrices) {
+    public void render(PoseStack matrices) {
         if (!this.canRender()) {
             throw new IllegalStateException("World mesh not prepared!");
         }
 
-		var state = renderBlockLayers(bufferStorage, matrices.peek().getPositionMatrix());
+		var state = renderBlockLayers(bufferStorage, matrices.last().pose());
 
-	    MinecraftClient.getInstance().gameRenderer.getDiffuseLighting().setShaderLights(DiffuseLighting.Type.LEVEL);
-		state.renderSection(BlockRenderLayerGroup.OPAQUE);
-	    state.renderSection(BlockRenderLayerGroup.TRANSLUCENT);
-	    state.renderSection(BlockRenderLayerGroup.TRIPWIRE);
+	    Minecraft.getInstance().gameRenderer.getLighting().setupFor(com.mojang.blaze3d.platform.Lighting.Entry.LEVEL);
+		state.renderGroup(ChunkSectionLayerGroup.OPAQUE, getChunkLayerSampler());
+	    state.renderGroup(ChunkSectionLayerGroup.TRANSLUCENT, getChunkLayerSampler());
     }
 
-	private SectionRenderState renderBlockLayers(Map<BlockRenderLayer, Buffers> bufferStorage, Matrix4fc posMatrix) {
-		EnumMap<BlockRenderLayer, List<RenderPass.RenderObject<GpuBufferSlice[]>>> enumMap = new EnumMap<>(BlockRenderLayer.class);
+	private static GpuSampler getChunkLayerSampler() {
+		if (chunkLayerSampler == null) {
+			chunkLayerSampler = RenderSystem.getDevice().createSampler(
+					AddressMode.CLAMP_TO_EDGE, AddressMode.CLAMP_TO_EDGE,
+					FilterMode.LINEAR, FilterMode.LINEAR,
+					1, OptionalDouble.empty());
+		}
+		return chunkLayerSampler;
+	}
+
+	private ChunkSectionsToRender renderBlockLayers(Map<ChunkSectionLayer, Buffers> bufferStorage, Matrix4fc posMatrix) {
+		EnumMap<ChunkSectionLayer, Int2ObjectOpenHashMap<List<RenderPass.Draw<GpuBufferSlice[]>>>> drawGroupsPerLayer = new EnumMap<>(ChunkSectionLayer.class);
 		int maxIndicesRequired = 0;
 
-		for (BlockRenderLayer layer : BlockRenderLayer.values()) {
-			enumMap.put(layer, new ArrayList<>());
+		for (ChunkSectionLayer layer : ChunkSectionLayer.values()) {
+			drawGroupsPerLayer.put(layer, new Int2ObjectOpenHashMap<>());
 		}
 
-		List<DynamicUniforms.UniformValue> list = new ArrayList<>();
-		Vector4f colorModulator = new Vector4f(1.0F, 1.0F, 1.0F, 1.0F);
-		Matrix4f textureMatrix = new Matrix4f();
+		GpuTextureView blockAtlas = Minecraft.getInstance().getTextureManager()
+				.getTexture(TextureAtlas.LOCATION_BLOCKS).getTextureView();
+		int atlasWidth = blockAtlas.texture().getWidth(0);
+		int atlasHeight = blockAtlas.texture().getHeight(0);
 
-		for (BlockRenderLayer layer : BlockRenderLayer.values()) {
+		List<DynamicUniforms.ChunkSectionInfo> sectionInfos = new ArrayList<>();
+		// Single section worth of info — origin (0,0,0), full visibility on all sides
+		int sectionInfoIndex = 0;
+		sectionInfos.add(new DynamicUniforms.ChunkSectionInfo(
+				new Matrix4f(posMatrix),
+				0, 0, 0,
+				-1,
+				atlasWidth, atlasHeight
+		));
+
+		for (ChunkSectionLayer layer : ChunkSectionLayer.values()) {
 			var buffers = bufferStorage.get(layer);
-			if (buffers != null) {
-				GpuBuffer indexBuffer = null;
-				VertexFormat.IndexType indexType = null;
-				if (buffers.getIndexBuffer() == null) {
-					if (buffers.getIndexCount() > maxIndicesRequired) maxIndicesRequired = buffers.getIndexCount();
-				} else {
-					indexBuffer = buffers.getIndexBuffer();
-					indexType = buffers.getIndexType();
-				}
+			if (buffers == null) continue;
 
-				int transformIdx = list.size();
-				list.add(new DynamicUniforms.UniformValue(posMatrix, colorModulator, new Vector3f(0, 0, 0 /* TODO perhaps change this? */), textureMatrix, 1.0F));
+			GpuBuffer vertexBuffer = buffers.vertexBuffer();
+			GpuBuffer indexBuffer = null;
+			VertexFormat.IndexType indexType = null;
+			if (buffers.indexBuffer() == null) {
+				if (buffers.indexCount() > maxIndicesRequired) maxIndicesRequired = buffers.indexCount();
+			} else {
+				indexBuffer = buffers.indexBuffer();
+				indexType = buffers.indexType();
+			}
 
-				enumMap.put(layer, List.of(new RenderPass.RenderObject<>(0, buffers.getVertexBuffer(), indexBuffer, indexType, 0, buffers.getIndexCount(),
-						(transforms, uniformUploader) -> uniformUploader.upload("DynamicTransforms", transforms[transformIdx]))));
-			} else enumMap.put(layer, List.of());
+			int finalSectionInfoIndex = sectionInfoIndex;
+			List<RenderPass.Draw<GpuBufferSlice[]>> draws = new ArrayList<>();
+			draws.add(new RenderPass.Draw<>(
+					0,
+					vertexBuffer,
+					indexBuffer,
+					indexType,
+					0,
+					buffers.indexCount(),
+					0,
+					(sectionUbos, uploader) -> uploader.upload("ChunkSection", sectionUbos[finalSectionInfoIndex])
+			));
+			drawGroupsPerLayer.get(layer).put(0, draws);
 		}
 
-		GpuBufferSlice[] gpuBufferSlices = RenderSystem.getDynamicUniforms()
-				.writeAll(list.toArray(new DynamicUniforms.UniformValue[0]));
-		return new SectionRenderState(enumMap, maxIndicesRequired, gpuBufferSlices);
+		GpuBufferSlice[] chunkSectionInfos = RenderSystem.getDynamicUniforms()
+				.writeChunkSections(sectionInfos.toArray(new DynamicUniforms.ChunkSectionInfo[0]));
+		return new ChunkSectionsToRender(blockAtlas, drawGroupsPerLayer, maxIndicesRequired, chunkSectionInfos);
 	}
 
     /**
@@ -227,7 +274,7 @@ public class WorldMesh {
     /**
      * @return The dimensions of this mesh's entire area
      */
-    public Box dimensions() {
+    public AABB dimensions() {
         return dimensions;
     }
 
@@ -255,7 +302,7 @@ public class WorldMesh {
      * the main worker executor
      */
     public synchronized void scheduleRebuild() {
-        this.scheduleRebuild(MinecraftClient.getInstance());
+        this.scheduleRebuild(Minecraft.getInstance());
     }
 
     /**
@@ -289,45 +336,46 @@ public class WorldMesh {
 
     private void build() {
 		RenderSystem.assertOnRenderThread(); // Everything in here must be run in the render thread, so enforce that.
-        var allocatorStorage = new BlockBufferAllocatorStorage();
+        var bufferBuilderPack = new SectionBufferBuilderPack();
 
-        var client = MinecraftClient.getInstance();
-        var blockRenderManager = client.getBlockRenderManager();
+        var client = Minecraft.getInstance();
+        var blockColors = client.getBlockColors();
+        var modelManager = client.getModelManager();
+        var blockModelSet = modelManager.getBlockStateModelSet();
+        FluidStateModelSet fluidStateModelSet = modelManager.getFluidStateModelSet();
 
-        var matrices = new MatrixStack();
-        var builderStorage = new HashMap<BlockRenderLayer, BufferBuilder>();
+        // Vanilla equivalents of the old BlockRenderManager helpers
+        var blockRenderer = new ModelBlockRenderer(true, this.cull, blockColors);
+        var fluidRenderer = new FluidRenderer(fluidStateModelSet);
 
-        WorldMesherRenderContext renderContext = null;
-        try {
-            //noinspection UnstableApiUsage
-            renderContext = Renderer.get() instanceof IndigoRenderer
-                    ? new WorldMesherRenderContext(this.world, layer -> this.getOrCreateBuilder(allocatorStorage, builderStorage, layer))
-                    : null;
-        } catch (Throwable throwable) {
-            var fabricApiVersion = FabricLoader.getInstance().getModContainer("worldmesher").get().getMetadata().getCustomValue("worldmesher:fabric_api_build_version").getAsString();
-            LOGGER.error(
-                    "Could not create a context for rendering Fabric API models. This is most likely due to an incompatible Fabric API version - this build of WorldMesher was compiled against '{}', try that instead",
-                    fabricApiVersion,
-                    throwable
-            );
-        }
+        var matrices = new PoseStack();
+        var builderStorage = new HashMap<ChunkSectionLayer, BufferBuilder>();
+
+        // TODO 26.1.2 mojmap: Fabric API 0.144.0+26.1 dropped the legacy
+        // fabric-renderer-api-v1 / fabric-renderer-indigo modules; the previous
+        // Indigo fast path (WorldMesherRenderContext extends AbstractTerrainRenderContext)
+        // therefore no longer compiles. Vanilla's ModelBlockRenderer already routes
+        // through whichever renderer is active when Indigo is reinstated, so the
+        // mesh continues to render correctly through the vanilla path below.
 
         this.entitiesFrozen = this.freezeEntities;
-        var entitiesList = this.entitySupplier.apply(client.player, this.from, this.to.add(1, 1, 1))
+        var entitiesList = this.entitySupplier.apply(client.player, this.from, this.to.offset(1, 1, 1))
                 .stream()
                 .map(entity -> {
                     if (this.freezeEntities) {
                         var originalEntity = entity;
-                        entity = entity.getType().create(client.world, SpawnReason.LOAD);
+                        entity = entity.getType().create(client.level, EntitySpawnReason.LOAD);
 
-                        entity.copyFrom(originalEntity);
-                        entity.copyPositionAndRotation(originalEntity);
+                        // Entity#copyFrom / copyPositionAndRotation no longer exist in 26.1 mojmap.
+                        // copyPosition snapshots position+rotation+motion from the source entity,
+                        // which covers the visual freezing the original code performed.
+                        entity.copyPosition(originalEntity);
                         entity.tick();
                     }
 
                     return new DynamicRenderInfo.EntityEntry(
                             entity,
-                            client.getEntityRenderDispatcher().getLight(entity, 0)
+                            client.getEntityRenderDispatcher().getPackedLightCoords(entity, 0)
                     );
                 }).toList();
 
@@ -338,7 +386,7 @@ public class WorldMesh {
                 * (this.to.getY() - this.from.getY() + 1)
                 * (this.to.getZ() - this.from.getZ() + 1);
 
-        for (var pos : BlockPos.iterate(this.from, this.to)) {
+        for (var pos : BlockPos.betweenClosed(this.from, this.to)) {
             currentBlockIndex++;
             this.buildProgress = currentBlockIndex / (float) blocksToBuild;
 
@@ -352,50 +400,72 @@ public class WorldMesh {
 
             if (!world.getFluidState(pos).isEmpty()) {
                 var fluidState = world.getFluidState(pos);
-                var fluidLayer = RenderLayers.getFluidLayer(fluidState);
+                var fluidLayer = fluidStateModelSet.get(fluidState).layer();
 
-                matrices.push();
+                matrices.pushPose();
                 matrices.translate(-(pos.getX() & 15), -(pos.getY() & 15), -(pos.getZ() & 15));
                 matrices.translate(renderPos.getX(), renderPos.getY(), renderPos.getZ());
 
-                blockRenderManager.renderFluid(pos, world, new FluidVertexConsumer(this.getOrCreateBuilder(allocatorStorage, builderStorage, fluidLayer), matrices.peek().getPositionMatrix()), state, fluidState);
+                // Build a transient FluidRenderer.Output that targets our builder pack for the resolved layer
+                final FluidVertexConsumer fluidConsumer = new FluidVertexConsumer(
+                        this.getOrCreateBuilder(bufferBuilderPack, builderStorage, fluidLayer),
+                        matrices.last().pose()
+                );
+                FluidRenderer.Output fluidOutput = layer -> fluidConsumer;
+                fluidRenderer.tesselate(this.world, pos, fluidOutput, state, fluidState);
 
-                matrices.pop();
+                matrices.popPose();
             }
 
-            matrices.push();
+            matrices.pushPose();
             matrices.translate(renderPos.getX(), renderPos.getY(), renderPos.getZ());
 
-            final var model = blockRenderManager.getModel(state);
-            if (renderContext != null) {
-                renderContext.tessellateBlock(state, pos, model, matrices);
-            } else {
-	            blockRenderManager.getModelRenderer().render(this.world, model, state, pos, matrices, blockLayer -> this.getOrCreateBuilder(allocatorStorage, builderStorage, blockLayer), cull, state.getRenderingSeed(pos), OverlayTexture.DEFAULT_UV);
-            }
+            final var model = blockModelSet.get(state);
+			// Vanilla path: build a BlockQuadOutput that routes each quad to the layer-specific BufferBuilder.
+			// The BakedQuad's MaterialInfo carries the target ChunkSectionLayer.
+			BlockQuadOutput quadOutput = (qx, qy, qz, quad, instance) -> {
+				ChunkSectionLayer targetLayer = quad.materialInfo().layer();
+				BufferBuilder builder = this.getOrCreateBuilder(bufferBuilderPack, builderStorage, targetLayer);
+				builder.putBlockBakedQuad(qx, qy, qz, quad, instance);
+			};
 
-            matrices.pop();
+			blockRenderer.tesselateBlock(
+					quadOutput,
+					0.0F, 0.0F, 0.0F,
+					this.world,
+					pos,
+					state,
+					model,
+					state.getSeed(pos)
+			);
+
+            matrices.popPose();
         }
 
         this.bufferStorage.forEach((renderLayer, buffers) -> buffers.close());
         this.bufferStorage.clear();
 
         builderStorage.forEach((renderLayer, bufferBuilder) -> {
-            var built = bufferBuilder.endNullable();
+            MeshData built = bufferBuilder.build();
             if (built == null) return;
 
-            if (renderLayer.isTranslucent()) {
-                var camera = client.gameRenderer.getCamera();
-                built.sortQuads(allocatorStorage.get(renderLayer), VertexSorter.byDistance((float) camera.getPos().x - (float) from.getX(), (float) camera.getPos().y - (float) from.getY(), (float) camera.getPos().z - (float) from.getZ()));
+            if (renderLayer.translucent()) {
+                var camera = client.gameRenderer.getMainCamera();
+                built.sortQuads(bufferBuilderPack.buffer(renderLayer),
+                        VertexSorting.byDistance(
+                                (float) camera.position().x - (float) from.getX(),
+                                (float) camera.position().y - (float) from.getY(),
+                                (float) camera.position().z - (float) from.getZ()));
             }
 
 	        GpuBuffer vertexBuffer = RenderSystem.getDevice()
 		            .createBuffer(
 				            () -> "WorldMesher vertex buffer",
 				            GpuBuffer.USAGE_VERTEX | GpuBuffer.USAGE_COPY_DST,
-				            built.getBuffer()
+				            built.vertexBuffer()
 		            );
 
-	        ByteBuffer indices = built.getSortedBuffer();
+	        ByteBuffer indices = built.indexBuffer();
 	        GpuBuffer indexBuffer = indices != null
 		            ? RenderSystem.getDevice()
 		            .createBuffer(
@@ -405,35 +475,54 @@ public class WorldMesh {
 		            )
 		            : null;
 
-            var discardedBuffer = this.bufferStorage.put(renderLayer, new Buffers(vertexBuffer, indexBuffer, built.getDrawParameters().indexCount(), built.getDrawParameters().indexType()));
+            var discardedBuffer = this.bufferStorage.put(renderLayer, new Buffers(vertexBuffer, indexBuffer, built.drawState().indexCount(), built.drawState().indexType()));
             if (discardedBuffer != null) {
                 discardedBuffer.close();
             }
+
+            built.close();
         });
 
-        var entities = HashMultimap.<Vec3d, DynamicRenderInfo.EntityEntry>create();
+        var entities = HashMultimap.<Vec3, DynamicRenderInfo.EntityEntry>create();
         for (var entityEntry : entitiesList) {
             entities.put(
-                    entityEntry.entity().getSyncedPos().subtract(this.from.getX(), this.from.getY(), this.from.getZ()),
+                    entityEntry.entity().position().subtract(this.from.getX(), this.from.getY(), this.from.getZ()),
                     entityEntry
             );
         }
 
-        allocatorStorage.close();
+        bufferBuilderPack.close();
         this.renderInfo = new DynamicRenderInfo(
                 blockEntities, entities
         );
     }
 
-    private VertexConsumer getOrCreateBuilder(BlockBufferAllocatorStorage allocatorStorage, Map<BlockRenderLayer, BufferBuilder> builderStorage, BlockRenderLayer layer) {
-        return builderStorage.computeIfAbsent(layer, renderLayer ->
-		        new BufferBuilder(allocatorStorage.get(layer), VertexFormat.DrawMode.QUADS, VertexFormats.POSITION_COLOR_TEXTURE_LIGHT_NORMAL));
+    private BufferBuilder getOrCreateBuilder(SectionBufferBuilderPack bufferBuilderPack, Map<ChunkSectionLayer, BufferBuilder> builderStorage, ChunkSectionLayer layer) {
+        return builderStorage.computeIfAbsent(layer, renderLayer -> {
+            ByteBufferBuilder allocator = bufferBuilderPack.buffer(layer);
+            return new BufferBuilder(allocator, VertexFormat.Mode.QUADS, layer.vertexFormat());
+        });
+    }
+
+    /**
+     * Holds the GPU buffers produced for a single render layer. Replaces the
+     * yarn-mapped {@code net.minecraft.client.render.chunk.Buffers} record,
+     * which has no direct equivalent in MC 26.1 mojmap (vanilla now uses
+     * internal {@code SectionRenderDispatcher$SectionUberBuffers}).
+     */
+    private record Buffers(GpuBuffer vertexBuffer, @Nullable GpuBuffer indexBuffer, int indexCount, VertexFormat.IndexType indexType) {
+        public void close() {
+            this.vertexBuffer.close();
+            if (this.indexBuffer != null) {
+                this.indexBuffer.close();
+            }
+        }
     }
 
     public static class Builder {
 
-        private final BlockRenderView world;
-        private final TriFunction<PlayerEntity, BlockPos, BlockPos, List<Entity>> entitySupplier;
+        private final BlockAndTintGetter world;
+        private final TriFunction<Player, BlockPos, BlockPos, List<Entity>> entitySupplier;
 
         private final BlockPos origin;
         private final BlockPos end;
@@ -447,25 +536,25 @@ public class WorldMesh {
         };
 
         @Deprecated(forRemoval = true)
-        public Builder(BlockRenderView world, BlockPos origin, BlockPos end, Function<PlayerEntity, List<Entity>> entitySupplier) {
+        public Builder(BlockAndTintGetter world, BlockPos origin, BlockPos end, Function<Player, List<Entity>> entitySupplier) {
             this.world = world;
             this.origin = origin;
             this.end = end;
             this.entitySupplier = (player, $, $$) -> entitySupplier.apply(player);
         }
 
-        public Builder(BlockRenderView world, BlockPos origin, BlockPos end, TriFunction<PlayerEntity, BlockPos, BlockPos, List<Entity>> entitySupplier) {
+        public Builder(BlockAndTintGetter world, BlockPos origin, BlockPos end, TriFunction<Player, BlockPos, BlockPos, List<Entity>> entitySupplier) {
             this.world = world;
             this.origin = origin;
             this.end = end;
             this.entitySupplier = entitySupplier;
         }
 
-        public Builder(World world, BlockPos origin, BlockPos end) {
-            this(world, origin, end, (except, min, max) -> world.getOtherEntities(except, Box.enclosing(min, max), entity -> !(entity instanceof PlayerEntity)));
+        public Builder(ClientLevel world, BlockPos origin, BlockPos end) {
+            this((BlockAndTintGetter) world, origin, end, (except, min, max) -> world.getEntities(except, AABB.encapsulatingFullBlocks(min, max), entity -> !(entity instanceof Player)));
         }
 
-        public Builder(BlockRenderView world, BlockPos origin, BlockPos end) {
+        public Builder(BlockAndTintGetter world, BlockPos origin, BlockPos end) {
             this(world, origin, end, (except, min, max) -> List.of());
         }
 

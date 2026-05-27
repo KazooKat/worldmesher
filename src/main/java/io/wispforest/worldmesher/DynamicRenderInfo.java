@@ -3,10 +3,10 @@ package io.wispforest.worldmesher;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableMultimap;
 import com.google.common.collect.Multimap;
-import net.minecraft.block.entity.BlockEntity;
-import net.minecraft.entity.Entity;
-import net.minecraft.util.math.BlockPos;
-import net.minecraft.util.math.Vec3d;
+import net.minecraft.core.BlockPos;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.phys.Vec3;
 
 import java.util.Map;
 
@@ -15,9 +15,9 @@ public class DynamicRenderInfo {
     public static DynamicRenderInfo EMPTY = new DynamicRenderInfo(ImmutableMap.of(), ImmutableMultimap.of());
 
     protected Map<BlockPos, BlockEntity> blockEntities;
-    protected Multimap<Vec3d, EntityEntry> entities;
+    protected Multimap<Vec3, EntityEntry> entities;
 
-    public DynamicRenderInfo(Map<BlockPos, BlockEntity> blockEntities, Multimap<Vec3d, EntityEntry> entities) {
+    public DynamicRenderInfo(Map<BlockPos, BlockEntity> blockEntities, Multimap<Vec3, EntityEntry> entities) {
         this.blockEntities = ImmutableMap.copyOf(blockEntities);
         this.entities = ImmutableMultimap.copyOf(entities);
     }
@@ -26,7 +26,7 @@ public class DynamicRenderInfo {
         return this.blockEntities;
     }
 
-    public Multimap<Vec3d, EntityEntry> entities() {
+    public Multimap<Vec3, EntityEntry> entities() {
         return this.entities;
     }
 

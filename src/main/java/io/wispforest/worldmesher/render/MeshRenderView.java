@@ -1,42 +1,42 @@
 package io.wispforest.worldmesher.render;
 
-import net.minecraft.block.BlockState;
-import net.minecraft.block.Blocks;
-import net.minecraft.block.entity.BlockEntity;
-import net.minecraft.fluid.FluidState;
-import net.minecraft.fluid.Fluids;
-import net.minecraft.util.math.BlockPos;
-import net.minecraft.util.math.Direction;
-import net.minecraft.world.BlockRenderView;
-import net.minecraft.world.LightType;
-import net.minecraft.world.biome.ColorResolver;
-import net.minecraft.world.chunk.light.LightingProvider;
+import net.minecraft.client.renderer.block.BlockAndTintGetter;
+import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.CardinalLighting;
+import net.minecraft.world.level.ColorResolver;
+import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.lighting.LevelLightEngine;
+import net.minecraft.world.level.material.FluidState;
+import net.minecraft.world.level.material.Fluids;
 import org.jetbrains.annotations.Nullable;
 
-public class MeshRenderView implements BlockRenderView {
+public class MeshRenderView implements BlockAndTintGetter {
 
-    private final BlockRenderView delegate;
+    private final BlockAndTintGetter delegate;
     private final BlockPos from, to;
 
-    public MeshRenderView(BlockRenderView delegate, BlockPos from, BlockPos to) {
+    public MeshRenderView(BlockAndTintGetter delegate, BlockPos from, BlockPos to) {
         this.delegate = delegate;
         this.from = from;
         this.to = to;
     }
 
     @Override
-    public float getBrightness(Direction direction, boolean shaded) {
-        return this.delegate.getBrightness(direction, shaded);
+    public CardinalLighting cardinalLighting() {
+        return this.delegate.cardinalLighting();
     }
 
     @Override
-    public LightingProvider getLightingProvider() {
-        return this.delegate.getLightingProvider();
+    public LevelLightEngine getLightEngine() {
+        return this.delegate.getLightEngine();
     }
 
     @Override
-    public int getColor(BlockPos pos, ColorResolver colorResolver) {
-        return this.delegate.getColor(pos, colorResolver);
+    public int getBlockTint(BlockPos pos, ColorResolver colorResolver) {
+        return this.delegate.getBlockTint(pos, colorResolver);
     }
 
     @Nullable
@@ -51,27 +51,27 @@ public class MeshRenderView implements BlockRenderView {
     public BlockState getBlockState(BlockPos pos) {
         return this.contains(pos)
                 ? this.delegate.getBlockState(pos)
-                : Blocks.AIR.getDefaultState();
+                : Blocks.AIR.defaultBlockState();
     }
 
     @Override
     public FluidState getFluidState(BlockPos pos) {
         return this.contains(pos)
                 ? this.delegate.getFluidState(pos)
-                : Fluids.EMPTY.getDefaultState();
+                : Fluids.EMPTY.defaultFluidState();
     }
 
     @Override
-    public int getLightLevel(LightType type, BlockPos pos) {
+    public int getBrightness(LightLayer type, BlockPos pos) {
         return this.contains(pos)
-                ? BlockRenderView.super.getLightLevel(type, pos)
-                : type == LightType.SKY ? 15 : 0;
+                ? BlockAndTintGetter.super.getBrightness(type, pos)
+                : type == LightLayer.SKY ? 15 : 0;
     }
 
     @Override
-    public int getBaseLightLevel(BlockPos pos, int ambientDarkness) {
+    public int getRawBrightness(BlockPos pos, int ambientDarkness) {
         return this.contains(pos)
-                ? BlockRenderView.super.getBaseLightLevel(pos, ambientDarkness)
+                ? BlockAndTintGetter.super.getRawBrightness(pos, ambientDarkness)
                 : 15;
     }
 
@@ -81,8 +81,8 @@ public class MeshRenderView implements BlockRenderView {
     }
 
     @Override
-    public int getBottomY() {
-        return this.delegate.getBottomY();
+    public int getMinY() {
+        return this.delegate.getMinY();
     }
 
     public boolean contains(BlockPos pos) {
