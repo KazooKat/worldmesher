@@ -23,8 +23,8 @@
     "worldmesher:fabric_api_build_version": "${fabric_api_version}"
   },
   "depends": {
-    "fabricloader": ">=0.11.3",
-    "fabric": ">=0.85.0",
-    "minecraft": ">=1.20.3"
+    "fabricloader": ">=0.19.2",
+    "fabric": ">=0.144.0",
+    "minecraft": ">=26.1"
   }
 }
