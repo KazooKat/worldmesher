@@ -119,7 +119,7 @@ public class WorldMesh {
 
 		var state = renderBlockLayers(bufferStorage, matrices.last().pose());
 
-	    Minecraft.getInstance().gameRenderer.getLighting().setupFor(com.mojang.blaze3d.platform.Lighting.Entry.LEVEL);
+	    Minecraft.getInstance().gameRenderer.lighting().setupFor(com.mojang.blaze3d.platform.Lighting.Entry.LEVEL);
 		state.renderGroup(ChunkSectionLayerGroup.OPAQUE, getChunkLayerSampler());
 	    state.renderGroup(ChunkSectionLayerGroup.TRANSLUCENT, getChunkLayerSampler());
     }
@@ -163,7 +163,7 @@ public class WorldMesh {
 
 			GpuBuffer vertexBuffer = buffers.vertexBuffer();
 			GpuBuffer indexBuffer = null;
-			VertexFormat.IndexType indexType = null;
+			com.mojang.blaze3d.IndexType indexType = null;
 			if (buffers.indexBuffer() == null) {
 				if (buffers.indexCount() > maxIndicesRequired) maxIndicesRequired = buffers.indexCount();
 			} else {
@@ -450,7 +450,7 @@ public class WorldMesh {
             if (built == null) return;
 
             if (renderLayer.translucent()) {
-                var camera = client.gameRenderer.getMainCamera();
+                var camera = client.gameRenderer.mainCamera();
                 built.sortQuads(bufferBuilderPack.buffer(renderLayer),
                         VertexSorting.byDistance(
                                 (float) camera.position().x - (float) from.getX(),
@@ -500,7 +500,7 @@ public class WorldMesh {
     private BufferBuilder getOrCreateBuilder(SectionBufferBuilderPack bufferBuilderPack, Map<ChunkSectionLayer, BufferBuilder> builderStorage, ChunkSectionLayer layer) {
         return builderStorage.computeIfAbsent(layer, renderLayer -> {
             ByteBufferBuilder allocator = bufferBuilderPack.buffer(layer);
-            return new BufferBuilder(allocator, VertexFormat.Mode.QUADS, layer.vertexFormat());
+            return new BufferBuilder(allocator, com.mojang.blaze3d.PrimitiveTopology.QUADS, layer.vertexFormat());
         });
     }
 
@@ -510,7 +510,7 @@ public class WorldMesh {
      * which has no direct equivalent in MC 26.1 mojmap (vanilla now uses
      * internal {@code SectionRenderDispatcher$SectionUberBuffers}).
      */
-    private record Buffers(GpuBuffer vertexBuffer, @Nullable GpuBuffer indexBuffer, int indexCount, VertexFormat.IndexType indexType) {
+    private record Buffers(GpuBuffer vertexBuffer, @Nullable GpuBuffer indexBuffer, int indexCount, com.mojang.blaze3d.IndexType indexType) {
         public void close() {
             this.vertexBuffer.close();
             if (this.indexBuffer != null) {
